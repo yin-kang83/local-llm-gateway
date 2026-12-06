@@ -39,7 +39,23 @@ from .errors import (
     ResponseTooLarge,
 )
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """拒绝一切重定向。
+
+    urllib 默认跟随 3xx，并把请求头原样转发给重定向目标 ——
+    一次 302 就能把 Authorization（API key）送到任意主机。
+    OpenAI 兼容端点不会返回重定向，出现即视为异常（失败即停）。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+#: 保留环境变量代理设置（同默认 opener），但拒绝重定向。
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler(), _NoRedirectHandler)
+
 DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
+
 DEFAULT_MODEL = "qwen2.5:1.5b"
 USER_AGENT = "local-llm-gateway/0.1.1"
 
@@ -219,7 +235,7 @@ class OpenAICompatibleBackend:
                 request = urllib.request.Request(
                     self._endpoint(path), data=body, headers=headers, method=method
                 )
-                with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
+                with _OPENER.open(request, timeout=self.timeout_s) as response:
                     raw = response.read(self.max_response_bytes + 1)
                 if len(raw) > self.max_response_bytes:
                     raise ResponseTooLarge(
@@ -244,6 +260,12 @@ class OpenAICompatibleBackend:
                 if status in RETRYABLE_STATUS and attempt < attempts:
                     self._backoff(attempt)
                     continue
+                if 300 <= status < 400:
+                    raise HTTPStatusError(
+                        f"backend returned a redirect (HTTP {status}); redirects are "
+                        "refused so credentials are never forwarded to another host",
+                        detail={"status": status, "path": path},
+                    ) from None
                 raise HTTPStatusError(
                     f"backend returned HTTP {status}",
                     detail={"status": status, "path": path, "body_excerpt": excerpt},
